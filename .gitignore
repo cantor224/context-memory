@@ -1,0 +1,13 @@
+# dependencies — none at runtime (@opencode/plugin resolves from the OpenCode
+# binary), but the integration test harness creates a temporary stub here.
+node_modules/
+
+# logs
+*.log
+debug.log
+
+# editor / OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

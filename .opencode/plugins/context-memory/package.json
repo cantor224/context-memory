@@ -1,0 +1,12 @@
+{
+  "name": "context-memory",
+  "version": "0.3.0",
+  "type": "module",
+  "description": "Durable session memory & project knowledge graph for OpenCode: compaction-hook-owned digest, context-hook pointer injection, LLM extraction into a per-project SQLite graph (FTS5), and memory_lookup + context_graph_search/expand/evidence tools.",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  }
+}

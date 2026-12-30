@@ -1,0 +1,9 @@
+# Text files: LF in the repo, checked out per-platform convention.
+* text=auto
+
+# Explicit source/docs — LF in the working tree too, so the plugin behaves
+# identically on Windows and Unix checkouts.
+*.ts text eol=lf
+*.mjs text eol=lf
+*.md text eol=lf
+*.json text eol=lf

@@ -1,0 +1,209 @@
+<div align="center">
+
+# Context Memory
+
+**Durable session memory & a project knowledge graph for [OpenCode](https://opencode.ai)** —
+a zero-dependency plugin that owns compaction, maintains a rolling digest, and
+extracts every durable fact into a persistent, queryable graph.
+
+[![Ko-Fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/cantor224)
+
+</div>
+
+---
+
+## What it does
+
+Long OpenCode sessions compact away their history. **Context Memory** makes sure
+nothing durable is lost:
+
+- **🗜️ Owns compaction** — the `compaction` hook distills the transcript delta into a
+  structured `digest.md` and returns it as the compaction summary. OpenCode's own
+  re-summarization is skipped entirely; same model call, better output.
+- **📌 Injects the pointer** — a `context` hook adds the digest pointer to system
+  instructions on *every* model call, with a per-model reserved token budget and a
+  stale-digest nudge.
+- **🧠 Builds a knowledge graph** — after each compaction, fresh digest entries are
+  extracted by an LLM pass into typed nodes (decisions, problems, goals, files,
+  terms, constraints, artifacts) in a per-project SQLite graph with FTS5 search.
+- **🔎 Three query tools** — `context_graph_search`, `context_graph_expand`, and
+  `context_graph_evidence` let any future session resume with O(queries), not
+  O(tokens). Every node traces back to the digest entry — and the raw session —
+  that produced it.
+- **🔁 Anti-rot** — idempotent upserts survive re-compaction; when a new decision
+  contradicts an old one, a `supersedes` edge links them and the old node flips to
+  `superseded`.
+- **🔍 Keyword recall** — `memory_lookup` pages the digest's INDEX / ARCHIVE on
+  demand.
+
+## Pipeline
+
+```mermaid
+flowchart LR
+    T[Session transcript] -->|compaction hook| D[distill.md digest<br/>HOT · INDEX · ARCHIVE]
+    D -->|event.result| S[Compaction summary<br/>HOT + pointer]
+    D -->|extractNodes| G[(Project graph<br/>SQLite + FTS5)]
+    G -->|context_graph_*| R[Future sessions<br/>search · expand · evidence]
+    R -->|evidence hop| D
+```
+
+## Storage
+
+| Path | Lifetime |
+|---|---|
+| `%TEMP%\opencode\session-memory\<sessionID>\digest.md` | disposable raw material |
+| `%LOCALAPPDATA%\opencode-context-graph\<project-key>\graph.db` | durable, per project |
+
+Project key = first 16 hex chars of `sha256(normalize(projectDir))`.
+
+## Install
+
+**Zero dependencies.** The plugin is plain TypeScript loaded natively by OpenCode —
+`@opencode/plugin` resolves from the OpenCode binary itself, so there is no
+`npm install` step anywhere.
+
+### Manual
+
+Copy the plugin folder into your project (or your global config):
+
+```
+your-project/
+└── .opencode/
+    └── plugins/
+        └── context-memory/   ← copy this folder here
+```
+
+```powershell
+# project scope (from the repo root)
+Copy-Item -Recurse .opencode\plugins\context-memory "$env:USERPROFILE\your-project\.opencode\plugins\"
+```
+
+It auto-loads on the next `opencode` run. Verify with the tool catalog
+(`memory_lookup`, `context_graph_search`, …) or the `[context-memory] loaded` log line.
+
+### 🤖 With an agent
+
+Point your agent (Claude Code, Codex, OpenCode, …) at this repo's page and say
+*"install the plugin from here"*. The repo ships an [AGENTS.md](AGENTS.md) with
+machine-readable setup instructions: requirements, install steps for project and
+global scope, verification, and troubleshooting. The agent does the rest.
+
+### Options
+
+Auto-loads with sane defaults. To override, use the object form in `opencode.json(c)`:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "./.opencode/plugins/context-memory",
+      "options": {
+        "reserved": { "percent": "5%", "of": "window" },
+        "distillModel": { "providerID": "anthropic", "id": "claude-haiku-..." },
+        "maxAgeDays": 14,
+        "extractModel": { "providerID": "openai", "id": "gpt-4o-mini" },
+        "graphDir": "C:\\custom\\graph-root",
+        "maxNodes": 30,
+        "maxCandidates": 10,
+        "maxAgeHours": 1
+      }
+    }
+  ]
+}
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `reserved` | `4000` | Reserved context budget for the pointer — flat number or `{ percent, of: "window" \| "output" }` (clamped 2k–16k) |
+| `dir` | `%TEMP%\opencode\session-memory` | Digest root |
+| `distillModel` | session model | Model for the distill call |
+| `maxAgeDays` | `14` | Digest dirs older than this are swept at load |
+| `extractModel` | `distillModel ?? session` | Model for graph extraction |
+| `graphDir` | `%LOCALAPPDATA%\opencode-context-graph` | Graph root |
+| `maxNodes` | `30` | Max nodes per extraction call |
+| `maxCandidates` | `10` | FTS candidate feed size per entry |
+| `maxAgeHours` | `1` | Only ingest digest entries updated within this window |
+
+## The tools
+
+| Tool | What it answers |
+|---|---|
+| `memory_lookup` | *What did this session's digest record about X?* |
+| `context_graph_search` | *What has this project decided / hit / built about X?* |
+| `context_graph_expand` | *What decided this? What supersedes it? What does it touch?* |
+| `context_graph_evidence` | *Show me the exact digest entry behind this node.* |
+
+## Compatibility with other agents
+
+The OpenCode-specific surface is exactly one file — `index.ts` (hooks, tool
+registration, `ctx.experimental.generate.text`). Everything else is pure Node
+(ESM + `node:sqlite`) with no adapter assumptions:
+
+| File | Portable? |
+|---|---|
+| `digest.ts`, `budget.ts`, `graph/*` | ✅ pure Node — lift as-is |
+| `distill.ts`, `session.mjs` | ✅ almost — only the `ctx.experimental.generate.text` call needs an agent-specific LLM call |
+| `index.ts` | 🔶 the adapter — rewrite per agent |
+
+| Agent | Verdict | Port path |
+|---|---|---|
+| **OpenCode** | ✅ native, full | — |
+| **OpenCode-family agents** sharing the V2 plugin API | ✅ works as-is | copy the folder |
+| **Claude Code** | 🔶 adapter port | `PreCompact` hook → distill; `SessionStart` hook or `CLAUDE.md` → pointer injection; tools as MCP server or skills. Core + digest format port untouched. |
+| **Codex CLI** | 🔶 partial | No public compaction hook; graph tools work via an MCP wrapper, digest maintenance needs a manual/skill-triggered distill. |
+| **Hermes / newer agents** | 🔶 depends | Full port needs: (a) a compaction/lifecycle hook, (b) dynamic tool registration, (c) an LLM call from plugin code. (a)+(b)+(c) ⇒ rewrite `index.ts` only. |
+
+## Repo layout
+
+```
+.opencode/plugins/context-memory/
+├── index.ts              # plugin: hooks + tools + sweep  (the only OpenCode-specific file)
+├── digest.ts             # digest format: parse / render / roll-down / merge / lookup
+├── budget.ts             # reserved-budget resolver
+├── distill.ts            # LLM distill call (transcript delta → digest update)
+├── session.mjs           # session-ID resolver
+├── references/
+│   └── digest-template.md
+├── graph/
+│   ├── store.ts          # SQLite store: schema, upsert, edges, FTS5 search, expand
+│   ├── project-key.ts    # project key + graph root resolution
+│   ├── extract.ts        # LLM extraction: digest entries → nodes + edges
+│   └── edges.ts          # query renderers for the three graph tools
+├── test-unit.mjs         # 108 checks
+└── test-integration.mjs  # 44 checks (fake ctx)
+```
+
+The repo root keeps the plugin at `.opencode/plugins/context-memory/` so the repo
+*is* the install layout: clone, copy one folder, done.
+
+## Tests
+
+Node ≥ 23 strips TypeScript types natively, so the suites run with plain `node`:
+
+```powershell
+node .opencode/plugins/context-memory/test-unit.mjs          # 108 passed
+node .opencode/plugins/context-memory/test-integration.mjs   # 44 passed
+```
+
+Both suites and the plugin were verified end-to-end on live sessions: a plant →
+quiz → contradiction gate where 5 planted facts were recalled **5/5** from the
+graph alone in a fresh session, and a re-decided fact produced a verified
+`supersedes` edge with a full evidence trace back to the source digest entry.
+
+## License
+
+[MIT](LICENSE)
+
+---
+
+<div align="center">
+
+## ☕ Support
+
+If Context Memory saved your session's memory — or your tokens — consider tipping:
+
+[![Support me on Ko-Fi](https://cdn.ko-fi.com/cdn/kofi3.png?v=3)](https://ko-fi.com/cantor224)
+
+**[ko-fi.com/cantor224](https://ko-fi.com/cantor224)**
+
+</div>
