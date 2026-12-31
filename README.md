@@ -2,9 +2,10 @@
 
 # Context Memory
 
-**Durable session memory & a project knowledge graph for [OpenCode](https://opencode.ai)** —
-a zero-dependency plugin that owns compaction, maintains a rolling digest, and
-extracts every durable fact into a persistent, queryable graph.
+**Durable, cross-session memory and a project knowledge graph for
+[OpenCode](https://opencode.ai) and other coding agents** — zero-dependency,
+anti-rot, queryable: reduces context overhead through structured digests and
+selective retrieval.
 
 [![Ko-Fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/cantor224)
 
