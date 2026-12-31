@@ -5,7 +5,7 @@ import path from "node:path"
 import { resolveBudget } from "./budget.ts"
 import {
   newDigest, parseDigest, renderDigest, renderPointer, appendEntry,
-  applyDistill, lookupDigest, rollDown, keywordsFor, now,
+  applyDistill, lookupDigest, rollDown, keywordsFor, now, readDigest, writeDigest,
 } from "./digest.ts"
 import { buildDelta, extractJSON, extractText } from "./distill.ts"
 import { GraphStore, ftsQuery, titleNorm, readEvidenceText } from "./graph/store.ts"
@@ -72,6 +72,15 @@ check("budget round-trip", reparsed.budget.tokens === 4000)
 check("index round-trip", reparsed.index.length === 2 && reparsed.index[0].anchor === "A-001" && reparsed.index[1].tag === "decision")
 check("archive round-trip", reparsed.archive.length === 2)
 check("archive fields", reparsed.archive[0].topic === "V2 plugin API surface" && reparsed.archive[1].detail === "summary = HOT + pointer line.")
+// multiline fields must round-trip: embedded newlines / "Outcome:" / ### must
+// not be mistaken for a new field or ARCHIVE heading.
+const ml = parseDigest(renderDigest({
+  ...newDigest("ses_ml", "proj"),
+  archive: [{ anchor: "A-001", tag: "fact", date: "2026-12-31", topic: "multi\nline topic",
+    context: "line1\nOutcome: fake\n### not a heading", outcome: "done", files: [], detail: "a\\b\nc" }],
+  index: [],
+}), "ses_ml")
+check("multiline round-trip", ml.archive[0].context === "line1\nOutcome: fake\n### not a heading" && ml.archive[0].topic === "multi\nline topic" && ml.archive[0].detail === "a\\b\nc")
 check("archive files field", reparsed.archive[0].files.length === 1)
 check("hot round-trip", reparsed.hot.includes("[D-001]") && reparsed.hot.includes("plant-and-quiz"))
 check("render is stable", renderDigest(reparsed) === rendered)
@@ -124,6 +133,67 @@ check("new D-id assigned", /\[D-002\] LLM distill/.test(m.hot), m.hot.match(/D-\
 check("threads replaced", m.hot.includes("plant-and-quiz pass gate") && !m.hot.includes("thread alpha"))
 check("entry appended", m.archive.some((e) => e.tag === "problem" && e.topic === "type stripping test"))
 check("index in sync", m.index.length === m.archive.length)
+
+// ---------------------------------------------------------------- focused digest regressions
+console.log("== focused digest regressions ==")
+const idDigest = newDigest("ses_ids", "edge")
+idDigest.budget = { tokens: 2000, why: "edge test" }
+applyDistill(idDigest, {
+  decisions: [
+    { id: "D-001", text: "explicit decision" },
+    { id: null, text: "automatic decision" },
+  ],
+})
+check("explicit ID advances auto-ID", (idDigest.hot.match(/\[D-\d+\]/g) ?? []).join(",") === "[D-001],[D-002]", idDigest.hot)
+
+const rollDigest = newDigest("ses_roll", "edge")
+rollDigest.budget = { tokens: 2000, why: "edge test" }
+applyDistill(rollDigest, {
+  decisions: Array.from({ length: 13 }, (_, i) => ({
+    id: null,
+    text: `decision ${i + 1} ${"x".repeat(400)}`,
+  })),
+})
+const hotDecisionCount = (rollDigest.hot.match(/^- \[D-\d+\]/gm) ?? []).length
+const archivedDecisions = rollDigest.archive.filter((e) => e.tag === "decision")
+check("13 decisions roll down without loss", hotDecisionCount === 12 && archivedDecisions.length === 1, `hot=${hotDecisionCount} archived=${archivedDecisions.length}`)
+const rolledDecisionIDs = [
+  ...rollDigest.hot.matchAll(/\[D-(\d+)\]/g),
+  ...rollDigest.archive.flatMap((e) => [...e.detail.matchAll(/\[D-(\d+)\]/g)]),
+].map((match) => match[1])
+check("rolled decision IDs stay unique", rolledDecisionIDs.length === 13 && new Set(rolledDecisionIDs).size === 13, rolledDecisionIDs.join(","))
+
+const clearDigest = newDigest("ses_clear", "edge")
+applyDistill(clearDigest, { activeFiles: [{ path: "a.ts", role: "old file" }] })
+applyDistill(clearDigest, { activeFiles: [] })
+check("empty active files clears stale entries", !clearDigest.hot.includes("a.ts"), clearDigest.hot)
+
+const multilineDigest = newDigest("ses_multi", "edge")
+appendEntry(multilineDigest, {
+  tag: "problem", date: now(), topic: "multiline detail",
+  context: "context", outcome: "outcome", files: [],
+  detail: "first line\n\nsecond line\nthird line",
+})
+const multilineRendered = renderDigest(multilineDigest)
+const multilineReparsed = parseDigest(multilineRendered, "ses_multi")
+check("multiline detail survives", multilineReparsed.archive[0]?.detail === "first line\n\nsecond line\nthird line", JSON.stringify(multilineReparsed.archive[0]?.detail))
+check("multiline render is stable", renderDigest(multilineReparsed) === multilineRendered)
+
+// ---------------------------------------------------------------- atomic file IO
+console.log("== atomic file IO ==")
+const ioDir = fs.mkdtempSync(path.join(os.tmpdir(), "cm-unit-io-"))
+const ioPath = path.join(ioDir, "nested", "digest.md")
+const ioDigest = newDigest("ses_io", "edge")
+appendEntry(ioDigest, { tag: "fact", date: now(), topic: "durable", context: "", outcome: "recorded", files: [], detail: "durable detail" })
+await writeDigest(ioPath, ioDigest)
+const ioRead = await readDigest(ioPath)
+check("atomic write round-trip", ioRead?.sessionID === "ses_io" && ioRead?.archive[0]?.detail === "durable detail")
+ioDigest.task = "replacement"
+await writeDigest(ioPath, ioDigest)
+const ioReplaced = await readDigest(ioPath)
+check("atomic replacement preserves valid digest", ioReplaced?.task === "replacement" && ioReplaced?.archive.length === 1)
+check("atomic temp files cleaned", fs.readdirSync(path.dirname(ioPath)).every((name) => !name.endsWith(".tmp")))
+fs.rmSync(ioDir, { recursive: true, force: true })
 
 // ---------------------------------------------------------------- lookup
 console.log("== lookup ==")
@@ -229,7 +299,10 @@ const sLike = store.search("999999")
 check("no-token LIKE fallback works (empty)", sLike.length === 0)
 
 console.log("== edges + supersede + expand ==")
-check("supersede marks old", store.getNode(store.search("stale auth", { status: "all" })[0].node.id).status === "superseded")
+const staleNode = store.search("stale auth", { status: "all" })[0].node
+check("supersede marks old", store.getNode(staleNode.id).status === "superseded")
+store.upsertNode({ type: "decision", title: "Stale auth decision", summary: "re-ingested", project: "proj" })
+check("re-upsert preserves superseded status", store.getNode(staleNode.id)?.status === "superseded")
 store.addEdge(a.id, c.id, "relates_to")
 check("addEdge new = true", store.addEdge(a.id, c.id, "relates_to") === false)
 check("addEdge unknown endpoint = false", store.addEdge(a.id, "n-nope", "mentions") === false)
@@ -380,6 +453,29 @@ check("jwt node marked superseded", exStore.getNode(jwtNode.id)?.status === "sup
 const ctxFail = { experimental: { generate: { text: async () => { throw new Error("boom") } } } }
 const outcomeFail = await extractNodes(ctxFail, extractParams, {})
 check("failure -> 0/0/0, no throw", outcomeFail.nodes === 0 && outcomeFail.edges === 0 && outcomeFail.supersedes === 0)
+const failedStates = exStore.extractionStates("proj", extractParams.digestPath)
+check("failed extraction is marked retryable", failedStates.get("A-001") === "failed" && failedStates.get("A-002") === "failed")
+
+// A failed entry remains eligible even after it ages out of maxAgeHours. The
+// retry also exercises the prompt's title-based edge references.
+let retryCalls = 0
+const retryCtx = {
+  experimental: { generate: { text: async () => {
+    retryCalls++
+    return { text: JSON.stringify({
+      nodes: [],
+      edges: [{ from: "Auth uses JWT tokens", to: "Archive heading parser rewrite", relation: "mentions" }],
+    }) }
+  } } },
+}
+const retryOutcome = await extractNodes(retryCtx, extractParams, { maxAgeHours: 0.001 })
+check("failed entries retry after age window", retryCalls === 1 && retryOutcome.edges === 1, JSON.stringify(retryOutcome))
+const parserNode = exStore.search("Archive heading parser rewrite", { status: "all" })[0]?.node
+check("title-based edge resolves", parserNode && exStore.expand(jwtNode.id, 1).neighbors.some((n) => n.relation === "mentions" && n.node.id === parserNode.id))
+const succeededStates = exStore.extractionStates("proj", extractParams.digestPath)
+check("retry marked succeeded", succeededStates.get("A-001") === "succeeded" && succeededStates.get("A-002") === "succeeded")
+const staleRetryOutcome = await extractNodes(retryCtx, extractParams, { maxAgeHours: 0.001 })
+check("succeeded stale entries are not re-extracted", retryCalls === 1 && staleRetryOutcome.nodes === 0 && staleRetryOutcome.edges === 0)
 
 exStore.close()
 fs.rmSync(exDir, { recursive: true, force: true })

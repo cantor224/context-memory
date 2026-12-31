@@ -28,7 +28,7 @@ sha256-16 of the canonical project directory. Format contract:
 
 ## Status
 
-Code complete: 108 unit + 44 integration checks green. Phase 2 shipped 2026-12-30
+Code complete: 124 unit + 44 integration checks green (audit pass 2026-12-31). Phase 2 shipped 2026-12-30
 (§2.4 pass gate passed twice — 1,100-article session + subagent-probe re-run).
 Phase 3 (context graph) shipped same day and passed the §3.7 gate: 5 planted facts,
 quiz 5/5 from graph search alone in a fresh session; contradiction leg produced a
@@ -70,6 +70,8 @@ is written into the digest header (`Budget: N tok (...)`) for debuggability.
 
 - **First compaction** creates the digest (LLM distill over the full transcript).
   **Later compactions** distill only messages newer than the digest's `Updated` stamp.
+  `buildDelta` guards invalid `since` dates (NaN → epoch) and truncates a single
+  oversized message to the cap instead of always accepting it.
 - **Message shapes:** the distill delta tolerates SDK/storage messages (`parts`, `info.parts`)
   and compaction-hook event messages (`content` array or bare string) — 2.6.x manual steer
   compactions deliver the `content` shape (bug fixed 2026-12-30; before that every non-first
@@ -77,14 +79,25 @@ is written into the digest header (`Budget: N tok (...)`) for debuggability.
 - **Distill failure** degrades gracefully: header bump + pointer still set; a total
   hook failure leaves `event.result` unset so OpenCode's own summarization runs.
 - **Renderer contract:** only HOT + INDEX are ever loaded into context; ARCHIVE is
-  paged on demand.
+  paged on demand. Field values are escaped on render (`\` → `\\`, newline → `\n`,
+  CR → `\r`), so multiline values containing `Outcome:` or `###` round-trip safely.
+- **Atomic writes:** `writeDigest` writes a UUID-named temp file and renames it
+  over the target (same directory), so readers never see a torn file. The context
+  hook re-reads under the per-session lock before writing the budget header,
+  preventing lost updates from concurrent compaction writes.
 - **Sweep:** digest dirs older than `maxAgeDays` are deleted at plugin load.
+- **HOT roll-down:** `rollDown` moves oldest decisions (then threads) to ARCHIVE
+  when over budget, and truncates the longest non-rollable line (current task /
+  active files) by the excess as a safety valve, so HOT always fits the cap.
 - **Graph extraction** (Phase 3): after distill writes `digest.md`, the compaction hook
   ingests fresh ARCHIVE entries (default: updated within the last hour) into the project
   graph via a second LLM call (piggybacks the compaction model — same cost, different prompt).
   Extraction failure logs and returns `{nodes:0}`; the digest is the source of truth and
   re-ingests on the next compaction. Idempotent upserts keyed on `(project, type, title_norm)`
-  survive re-compaction; `supersedes` edges are the anti-rot mechanism.
+  survive re-compaction; `supersedes` edges are the anti-rot mechanism. `supersede`
+  validates both endpoints and commits status+edge in one transaction, so a failure
+  between the two can never leave a half-applied state; a status-omitting re-upsert
+  preserves the stored status instead of resurrecting a superseded/resolved node.
 
 ## Files
 
@@ -117,8 +130,8 @@ recall protocol is the pointer block + `memory_lookup` description, its script w
 Node ≥ 23 strips TS types natively, so both suites run with plain `node`:
 
 ```powershell
-# Pure logic: budget resolver, digest parse/render/roll/merge/lookup, distill helpers
-node .opencode/plugins/context-memory/test-unit.mjs          # 108 checks
+# Pure logic: budget resolver, digest parse/render/roll/merge/lookup, distill helpers (incl. multiline escaping, atomic supersede, cap/date guards)
+node .opencode/plugins/context-memory/test-unit.mjs          # 124 checks
 
 # Full wiring under a fake ctx: hooks, tool, distill, budget write-through.
 # Creates a temporary @opencode/plugin stub and removes it afterwards.

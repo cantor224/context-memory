@@ -84,7 +84,7 @@ Three levels, in increasing order of confidence:
 3. **Full smoke (optional, needs Node ≥ 23):** run the suites from the repo root:
 
    ```powershell
-   node .opencode/plugins/context-memory/test-unit.mjs          # expect: 108 passed
+   node .opencode/plugins/context-memory/test-unit.mjs          # expect: 124 passed
    node .opencode/plugins/context-memory/test-integration.mjs   # expect: 44 passed
    ```
 
@@ -127,6 +127,7 @@ If the human wants to inspect the graph: it's SQLite (WAL mode) —
 | Tools missing from catalog | Plugin didn't load: check the folder is directly under `plugins/` (not double-nested `plugins/context-memory/context-memory/`), check `package.json` has `name` + `exports` |
 | `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX` on import | An OpenCode build too old to transpile TS at load — update OpenCode |
 | Graph tools return nothing after first compaction | Normal: extraction only ingests digest entries updated in the last hour (`maxAgeHours`). Compaction must have actually run |
+| Digest write looks torn / budget header reverts | Fixed in audit pass: atomic temp+rename writes + context hook re-reads under the per-session lock before writing |
 | `0 nodes` after compaction | Entries are older than `maxAgeHours` (e.g. back-filled digest) — raise `maxAgeHours` in options |
 | Stray `node_modules/@opencode/plugin` shadows the bundle | Delete it (see step 2) |
 | Windows path oddities in the graph | Project key normalizes to forward slashes + lowercase — that's intentional, not a bug |
@@ -134,8 +135,8 @@ If the human wants to inspect the graph: it's SQLite (WAL mode) —
 ## Reporting back to the human
 
 Done means: folder copied → OpenCode lists the four tools → (optionally) suites
-green. Tell them the tool names and where the data lives; everything else is in
-the README.
+green (124 unit + 44 integration). Tell them the tool names and where the data
+lives; everything else is in the README.
 
 ---
 

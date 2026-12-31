@@ -143,6 +143,21 @@ function entryAge(e: { date: string }): number {
   return Date.now() - local
 }
 
+function resolveEdgeEndpoint(
+  reference: string,
+  anchorToID: Map<string, string>,
+  store: GraphStore,
+  project: string,
+): string | undefined {
+  const anchored = anchorToID.get(reference)
+  if (anchored) return anchored
+  if (reference.startsWith("n-")) return reference
+  // The prompt permits titles. Resolve only an unambiguous exact title match;
+  // silently choosing one of several same-title nodes could create a wrong edge.
+  const matches = store.findNodesByTitle(project, reference)
+  return matches.length === 1 ? matches[0].id : undefined
+}
+
 export async function extractNodes(
   ctx: Ctx,
   params: {
@@ -156,17 +171,44 @@ export async function extractNodes(
 ): Promise<ExtractOutcome> {
   const digest = params.digest
   const store = params.store
+  let attempted: string[] = []
+  const mark = (status: "pending" | "failed" | "succeeded") => {
+    for (const anchor of attempted) {
+      try {
+        store.setExtractionState(params.project, params.digestPath, anchor, status)
+      } catch {
+        // The original extraction result is still more useful than a state-write error.
+      }
+    }
+  }
+
   try {
-    // Fresh entries only: the caller has just appended them (compaction ran),
-    // so date ≈ now. Older entries were extracted on an earlier compaction —
-    // re-ingesting them every time would waste tokens and re-stamp evidence.
-    // maxAgeHours is the escape hatch for backfill ("re-ingest everything
-    // from the last 24h"); default 1h.
+    // Fresh entries are normal extraction work. Failed/pending entries are also
+    // retained as retries even after they age out of maxAgeHours, so a failed
+    // compaction is not permanently skipped.
     const maxAgeMs = (options.maxAgeHours ?? 1) * 3_600_000
-    const entries = digest.archive
-      .filter((e) => entryAge(e) <= maxAgeMs)
-      .slice(-(options.maxNodes ?? 30))
+    const states = store.extractionStates(params.project, params.digestPath)
+    const maxEntries = Math.max(1, options.maxNodes ?? 30)
+    const retries = digest.archive.filter((e) => {
+      const status = states.get(e.anchor)
+      return status === "failed" || status === "pending"
+    })
+    const retryAnchors = new Set(retries.map((e) => e.anchor))
+    const fresh = digest.archive.filter(
+      (e) => !retryAnchors.has(e.anchor) && entryAge(e) <= maxAgeMs,
+    )
+    // Prioritize retries, then fill any remaining slots with fresh entries.
+    const entries = retries.slice(-maxEntries)
+    if (entries.length < maxEntries) {
+      entries.push(...fresh.slice(-(maxEntries - entries.length)))
+    }
     if (entries.length === 0) return { nodes: 0, edges: 0, supersedes: 0 }
+
+    attempted = entries.map((e) => e.anchor)
+    // Pending also makes a crash/interruption retryable on a later compaction.
+    for (const anchor of attempted) {
+      store.setExtractionState(params.project, params.digestPath, anchor, "pending")
+    }
 
     const entryTexts = entries.map((e) => {
       const lines = [`### ${e.anchor} [${e.tag}] — ${e.date} — ${e.topic}`]
@@ -192,12 +234,17 @@ export async function extractNodes(
     const model = options.extractModel ?? params.model
     const res = await ctx.experimental.generate.text({ model, prompt })
     const result = extractJSON(extractText(res))
-    if (!result) return { nodes: 0, edges: 0, supersedes: 0 }
+    if (!result) {
+      mark("failed")
+      return { nodes: 0, edges: 0, supersedes: 0 }
+    }
 
-    // Upsert nodes.
+    // Upsert nodes. Only trust anchors from the entries we actually extracted:
+    // a model-supplied anchor outside this batch has no evidence behind it.
     const anchorToID = new Map<string, string>()
     let nodeCount = 0
     for (const n of result.nodes ?? []) {
+      if (!n.title?.trim() || !attempted.includes(n.anchor)) continue
       const upserted = store.upsertNode({
         type: n.type,
         title: n.title,
@@ -211,25 +258,27 @@ export async function extractNodes(
       nodeCount++
     }
 
-    // Add edges.
+    // Add edges. References may be anchors from this result, node IDs, or titles.
     let edgeCount = 0
     let supersedesCount = 0
     for (const e of result.edges ?? []) {
-      const fromID = anchorToID.get(e.from) ?? e.from // fallback: assume it's already an ID
-      const toID = anchorToID.get(e.to) ?? e.to
-      if (!fromID.startsWith("n-") || !toID.startsWith("n-")) continue
+      const fromID = resolveEdgeEndpoint(e.from, anchorToID, store, params.project)
+      const toID = resolveEdgeEndpoint(e.to, anchorToID, store, params.project)
+      if (!fromID || !toID) continue
       if (e.relation === "supersedes") {
-        // supersede() adds the edge AND marks the old node.
-        if (store.supersede(toID, fromID)) supersedesCount++
-        edgeCount++
+        // supersede() adds the edge AND marks the old node; only count the edge
+        // when it was actually inserted (a pre-superseded old node can still
+        // gain a fresh edge, so status change alone is not the signal).
+        if (store.supersede(toID, fromID)) { supersedesCount++; edgeCount++ }
       } else {
-        store.addEdge(fromID, toID, e.relation)
-        edgeCount++
+        if (store.addEdge(fromID, toID, e.relation)) edgeCount++
       }
     }
 
+    mark("succeeded")
     return { nodes: nodeCount, edges: edgeCount, supersedes: supersedesCount }
   } catch (err) {
+    mark("failed")
     console.error("[context-memory] graph extraction failed:", err)
     return { nodes: 0, edges: 0, supersedes: 0 }
   }

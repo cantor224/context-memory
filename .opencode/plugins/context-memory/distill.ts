@@ -95,7 +95,10 @@ function messageText(m: any): string {
 // oldest-first, capped at maxDeltaChars (kept from the newest end).
 export function buildDelta(messages: any[], sinceISO: string | undefined, maxChars: number): string {
   if (!messages?.length) return ""
-  const since = sinceISO ? Date.parse(sinceISO) : 0
+  // Invalid / unparseable since -> epoch (include everything) rather than NaN,
+  // which silently behaved like epoch but was hard to reason about.
+  const parsedSince = sinceISO ? Date.parse(sinceISO) : 0
+  const since = Number.isFinite(parsedSince) ? parsedSince : 0
   const picked: { role: string; text: string }[] = []
   for (const m of messages) {
     const t = messageTime(m)
@@ -105,12 +108,18 @@ export function buildDelta(messages: any[], sinceISO: string | undefined, maxCha
     if (!text.trim()) continue
     picked.push({ role, text })
   }
-  // Walk from newest, accumulate until the cap.
+  // Walk from newest, accumulate until the cap. A single oversized message is
+  // truncated to fit the cap (previously the first chunk was always accepted).
   const chunks: string[] = []
   let total = 0
   for (let i = picked.length - 1; i >= 0; i--) {
-    const chunk = `### ${picked[i].role}\n${picked[i].text}`
-    if (total + chunk.length > maxChars && chunks.length > 0) break
+    const header = `### ${picked[i].role}\n`
+    let chunk = `${header}${picked[i].text}`
+    if (total + chunk.length > maxChars) {
+      if (chunks.length > 0) break
+      const room = Math.max(0, maxChars - total - header.length)
+      chunk = `${header}${picked[i].text.slice(0, room)}`
+    }
     chunks.push(chunk)
     total += chunk.length
   }
@@ -165,6 +174,35 @@ Rules:
 
 // ---------------------------------------------------------------- JSON extraction
 
+function isDistillShape(p: unknown): p is DistillInput {
+  if (!p || typeof p !== "object" || Array.isArray(p)) return false
+  const o = p as Record<string, unknown>
+  if (o.task !== undefined && typeof o.task !== "string") return false
+  if (o.currentTask !== undefined && typeof o.currentTask !== "string") return false
+  if (o.activeFiles !== undefined) {
+    if (!Array.isArray(o.activeFiles)) return false
+    for (const f of o.activeFiles as unknown[]) {
+      if (!f || typeof f !== "object" || typeof (f as any).path !== "string" || typeof (f as any).role !== "string") return false
+    }
+  }
+  if (o.decisions !== undefined) {
+    if (!Array.isArray(o.decisions)) return false
+    for (const d of o.decisions as unknown[]) {
+      if (!d || typeof d !== "object" || typeof (d as any).text !== "string") return false
+    }
+  }
+  if (o.threads !== undefined) {
+    if (!Array.isArray(o.threads) || o.threads.some((t) => typeof t !== "string")) return false
+  }
+  if (o.entries !== undefined) {
+    if (!Array.isArray(o.entries)) return false
+    for (const e of o.entries as unknown[]) {
+      if (!e || typeof e !== "object") return false
+    }
+  }
+  return true
+}
+
 export function extractJSON(text: string): DistillInput | undefined {
   const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/)
   const candidates = [fence?.[1], text]
@@ -175,7 +213,7 @@ export function extractJSON(text: string): DistillInput | undefined {
     if (start === -1 || end <= start) continue
     try {
       const parsed = JSON.parse(c.slice(start, end + 1))
-      if (parsed && typeof parsed === "object") return parsed as DistillInput
+      if (parsed && typeof parsed === "object" && isDistillShape(parsed)) return parsed as DistillInput
     } catch {
       // try next candidate
     }

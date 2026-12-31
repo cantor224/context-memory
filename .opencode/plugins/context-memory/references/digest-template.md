@@ -5,6 +5,11 @@ Budget: <N> tok (<percent> of window, resolved <YYYY-MM-DD>; fallback 4k)
 
 <!-- Phase 2: the context-memory plugin owns this file.
      - It writes/refreshes digest.md at compaction and resolves the budget per request.
+     - WRITES: atomic (UUID temp file + rename); the context hook re-reads under the
+       per-session lock before writing the budget header.
+     - ESCAPING: field values are escaped on render (\ → \\, newline → \n, CR → \r)
+       so multiline values containing "Outcome:" or "###" never parse as new fields
+       or ARCHIVE headings. Legacy unescaped files still parse line-by-line.
      - RENDERING: only HOT + INDEX are loaded into context; ARCHIVE is paged on demand
        (memory_lookup tool or read/grep). Never render the full file.
      - IDs: every ARCHIVE entry carries a stable anchor + type tag: A-### [tag].
@@ -22,7 +27,9 @@ Budget: <N> tok (<percent> of window, resolved <YYYY-MM-DD>; fallback 4k)
 ## HOT
 
 <!-- HARD CAP: the resolved budget above. At ~4k tokens ≈ 16,000 characters.
-     Oldest entries roll down to ARCHIVE on update, keeping their D-### IDs. -->
+     Oldest decisions (then threads) roll down to ARCHIVE on update, keeping their
+     D-### IDs; if the longest non-rollable line (current task / active files)
+     still overflows, it is truncated by the excess rather than silently spilling. -->
 
 ### Current task
 

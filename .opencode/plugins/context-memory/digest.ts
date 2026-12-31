@@ -14,6 +14,7 @@
 // IDs: ARCHIVE anchors A-### are stable; decisions carry D-### ids in HOT.
 // Type tags (fixed vocabulary): task | decision | problem | file | research | fact.
 
+import { randomUUID } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
 
@@ -68,9 +69,15 @@ export function nextAnchor(digest: Digest): string {
   return `A-${String(max + 1).padStart(3, "0")}`
 }
 
-function nextDecisionID(hot: string): number {
+function nextDecisionID(digest: Digest): number {
   let max = 0
-  for (const m of hot.matchAll(/\[D-(\d+)\]/g)) max = Math.max(max, Number(m[1]))
+  for (const m of digest.hot.matchAll(/\[D-(\d+)\]/g)) max = Math.max(max, Number(m[1]))
+  // Rolled-down decisions keep their IDs in ARCHIVE. Including them prevents
+  // a later compaction from reusing an ID that is no longer visible in HOT.
+  for (const e of digest.archive) {
+    const text = `${e.topic}\n${e.outcome}\n${e.detail}`
+    for (const m of text.matchAll(/\[D-(\d+)\]/g)) max = Math.max(max, Number(m[1]))
+  }
   return max + 1
 }
 
@@ -100,7 +107,30 @@ const STOPWORDS = new Set([
   "just", "like", "been", "being", "does", "did", "done", "more", "most", "other", "each",
 ])
 
+
+// Field values are escaped on render (backslash -> double-backslash, newline -> \n,
+// CR -> \r) so a multiline value containing "Outcome:", "###" etc. can never be
+// mistaken for metadata or a new ARCHIVE heading. Legacy files written before
+// escaping still parse line-by-line via field().
+export function encodeFieldValue(v: string): string {
+  return v.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/\r/g, "\\r")
+}
+export function decodeFieldValue(v: string): string {
+  let out = ""
+  for (let i = 0; i < v.length; i++) {
+    if (v[i] === "\\" && i + 1 < v.length) {
+      const next = v[i + 1]
+      if (next === "n") { out += "\n"; i++; continue }
+      if (next === "r") { out += "\r"; i++; continue }
+      if (next === "\\") { out += "\\"; i++; continue }
+    }
+    out += v[i]
+  }
+  return out
+}
+
 // ---------------------------------------------------------------- parse
+
 
 export function newDigest(sessionID: string, project: string): Digest {
   return {
@@ -203,7 +233,7 @@ function parseArchive(text: string): ArchiveEntry[] {
         topic = tail.replace(/^(?:—|-)\s*/, "").trim()
       }
     }
-    marks.push({ index: m.index!, anchor: m[1], tag: m[2] ?? "fact", date, topic })
+    marks.push({ index: m.index!, anchor: m[1], tag: m[2] ?? "fact", date, topic: decodeFieldValue(topic) })
   }
   for (let i = 0; i < marks.length; i++) {
     const end = i + 1 < marks.length ? marks[i + 1].index : text.length
@@ -226,8 +256,18 @@ function parseArchive(text: string): ArchiveEntry[] {
 }
 
 function field(body: string, name: string): string {
-  const re = new RegExp(`^${name}:\\s*(.*)$`, "m")
-  return body.match(re)?.[1]?.trim() ?? ""
+  const lines = body.split("\n")
+  const start = lines.findIndex((line) => line.startsWith(`${name}:`))
+  if (start < 0) return ""
+
+  // Fields may continue on following lines (notably Detail). Stop at the next
+  // field or archive heading instead of keeping only the first line.
+  const values = [lines[start].slice(name.length + 1)]
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^(?:Context|Outcome|Files|Detail):/.test(lines[i]) || /^###/.test(lines[i])) break
+    values.push(lines[i])
+  }
+  return decodeFieldValue(values.join("\n").trim())
 }
 
 // ---------------------------------------------------------------- render
@@ -257,15 +297,17 @@ export function renderDigest(digest: Digest): string {
     lines.push(renderEntry(e))
     lines.push("")
   }
-  return lines.join("\n").replace(/\n{3,}/g, "\n\n")
+  // Do not collapse blank lines globally: they may be content inside a multiline
+  // ARCHIVE field, and render/parse must round-trip them.
+  return lines.join("\n")
 }
 
 function renderEntry(e: ArchiveEntry): string {
-  const lines = [`### ${e.anchor} [${e.tag}] — ${e.date} — ${e.topic}`]
-  lines.push(`Context: ${e.context}`)
-  lines.push(`Outcome: ${e.outcome}`)
+  const lines = [`### ${e.anchor} [${e.tag}] — ${e.date} — ${encodeFieldValue(e.topic)}`]
+  lines.push(`Context: ${encodeFieldValue(e.context)}`)
+  lines.push(`Outcome: ${encodeFieldValue(e.outcome)}`)
   if (e.files.length) lines.push(`Files: ${e.files.join(", ")}`)
-  lines.push(`Detail: ${e.detail}`)
+  lines.push(`Detail: ${encodeFieldValue(e.detail)}`)
   return lines.join("\n")
 }
 
@@ -333,14 +375,19 @@ function hotChars(digest: Digest): number {
 export function rollDown(digest: Digest, budgetTokens: number): number {
   const capChars = Math.max(2_000, budgetTokens * 4) // ~4 chars per token
   let moved = 0
-  while (hotChars(digest) > capChars) {
+  while (true) {
     const s = parseHot(digest.hot)
+    const overBudget = hotChars(digest) > capChars
+    // Keep at most 12 HOT decisions, but move the oldest ones to ARCHIVE rather
+    // than dropping them. Budget overflow can also roll the sole remaining
+    // decision, which is safer than truncating an unrelated Current task.
+    if (!overBudget && s.decisions.length <= 12) break
     let bullet: string | undefined
     let tag: Tag = "decision"
-    if (s.decisions.length > 1) {
+    if (s.decisions.length > 0 && (overBudget || s.decisions.length > 12)) {
       bullet = s.decisions.pop() // newest-first list -> last is oldest
       tag = "decision"
-    } else if (s.threads.length > 0) {
+    } else if (overBudget && s.threads.length > 0) {
       bullet = s.threads.pop()
       tag = "task"
     }
@@ -361,13 +408,22 @@ export function rollDown(digest: Digest, budgetTokens: number): number {
     digest.hot = renderHot(s)
     moved++
   }
-  // Safety valve: Current task is not rollable, so a bloated one would keep HOT
-  // over cap forever. Truncate it (with a marker) rather than silently overflow.
-  if (hotChars(digest) > capChars) {
+  // Safety valve: Current task and active files are not rollable, so a bloated
+  // one would keep HOT over cap forever. Truncate the longest such line by the
+  // excess rather than silently overflowing (preserves all entries).
+  while (hotChars(digest) > capChars) {
     const s = parseHot(digest.hot)
     const over = hotChars(digest) - capChars
-    const keep = Math.max(0, s.currentTask.length - over - 32)
-    s.currentTask = `${s.currentTask.slice(0, keep)} […truncated by roll-down]`
+    let idx = -1
+    let longest = 0
+    s.activeFiles.forEach((f, i) => { if (f.length > longest) { longest = f.length; idx = i } })
+    if (s.currentTask.length > longest) { idx = -1; longest = s.currentTask.length }
+    if (idx >= 0 && s.activeFiles[idx].length > 10) {
+      s.activeFiles[idx] = s.activeFiles[idx].slice(0, Math.max(10, s.activeFiles[idx].length - over))
+    } else if (s.currentTask.length > 10) {
+      const keep = Math.max(0, s.currentTask.length - over - 32)
+      s.currentTask = `${s.currentTask.slice(0, keep)} […truncated by roll-down]`
+    } else break
     digest.hot = renderHot(s)
   }
   return moved
@@ -410,12 +466,13 @@ export interface DistillInput {
 // - entries: appended with fresh anchors
 // Then roll HOT down to budget.
 export function applyDistill(digest: Digest, d: DistillInput): void {
-  if (d.task) digest.task = d.task
+  if (d.task !== undefined) digest.task = d.task
 
   const s = parseHot(digest.hot)
-  if (d.currentTask) s.currentTask = d.currentTask
+  if (d.currentTask !== undefined) s.currentTask = d.currentTask
 
-  if (d.activeFiles?.length) {
+  if (d.activeFiles) {
+    // An empty list is a real replacement: it clears stale active files.
     s.activeFiles = d.activeFiles.map((f) => `${f.path} — ${f.role}`)
   }
 
@@ -426,13 +483,29 @@ export function applyDistill(digest: Digest, d: DistillInput): void {
       const m = text.match(/^\[?(D-\d+)\]?/)
       if (m) existing.set(m[1], i)
     })
-    let nextID = nextDecisionID(digest.hot)
+    // A rolled-down decision is already durable in ARCHIVE. Do not add a second
+    // HOT bullet with the same ID when the model repeats that archived decision.
+    const archivedDecisionIDs = new Set<string>()
+    for (const e of digest.archive) {
+      if (e.tag !== "decision") continue
+      for (const m of `${e.outcome}\n${e.detail}`.matchAll(/\[D-(\d+)\]/g)) {
+        archivedDecisionIDs.add(`D-${m[1]}`)
+      }
+    }
+    let nextID = nextDecisionID(digest)
     for (const dec of d.decisions) {
-      const text = dec.text.trim()
+      const text = dec.text.trim().replace(/\r?\n/g, " ")
       if (!text) continue
       const id = dec.id?.match(/D-\d+/)?.[0]
+      if (id) {
+        const idNumber = Number(id.slice(2))
+        if (idNumber >= nextID) nextID = idNumber + 1
+      }
       if (id && existing.has(id)) {
         s.decisions[existing.get(id)!] = `[${id}] ${text}`
+      } else if (id && archivedDecisionIDs.has(id)) {
+        // Keep ARCHIVE append-only; the archived bullet already owns this ID.
+        continue
       } else if (id) {
         s.decisions.push(`[${id}] ${text}`)
         existing.set(id, s.decisions.length - 1)
@@ -441,8 +514,8 @@ export function applyDistill(digest: Digest, d: DistillInput): void {
         nextID++
       }
     }
-    // Cap: keep the newest 12; older ones roll down on the next pass.
-    if (s.decisions.length > 12) s.decisions = s.decisions.slice(-12)
+    // rollDown archives the oldest decisions when the 12-item cap is exceeded;
+    // never slice them away here.
   }
 
   if (d.threads) s.threads = d.threads.map((t) => t.trim()).filter(Boolean)
@@ -543,6 +616,16 @@ export async function readDigest(p: string): Promise<Digest | undefined> {
 }
 
 export async function writeDigest(p: string, digest: Digest): Promise<void> {
-  await fs.mkdir(path.dirname(p), { recursive: true })
-  await fs.writeFile(p, renderDigest(digest), "utf8")
+  const dir = path.dirname(p)
+  await fs.mkdir(dir, { recursive: true })
+  // Rename within the same directory so readers never see a partially written
+  // digest. The UUID avoids temp-name collisions between concurrent writers.
+  const tmp = path.join(dir, `.${path.basename(p)}.${randomUUID()}.tmp`)
+  try {
+    await fs.writeFile(tmp, renderDigest(digest), "utf8")
+    await fs.rename(tmp, p)
+  } catch (err) {
+    await fs.rm(tmp, { force: true }).catch(() => undefined)
+    throw err
+  }
 }

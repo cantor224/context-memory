@@ -30,6 +30,7 @@ export type NodeType = (typeof NODE_TYPES)[number]
 
 export const NODE_STATUSES = ["active", "superseded", "resolved"] as const
 export type NodeStatus = (typeof NODE_STATUSES)[number]
+export type ExtractionStatus = "pending" | "failed" | "succeeded"
 
 export const EDGE_RELATIONS = [
   "decided_by",
@@ -136,6 +137,15 @@ CREATE TRIGGER IF NOT EXISTS nodes_ad AFTER DELETE ON nodes BEGIN
   INSERT INTO nodes_fts (nodes_fts, rowid, title, summary)
     VALUES ('delete', old.rid, old.title, old.summary);
 END;
+
+CREATE TABLE IF NOT EXISTS extraction_state (
+  project     TEXT NOT NULL,
+  digest_path TEXT NOT NULL,
+  anchor      TEXT NOT NULL,
+  status      TEXT NOT NULL,
+  updated     TEXT NOT NULL,
+  PRIMARY KEY (project, digest_path, anchor)
+);
 `
 
 export function titleNorm(title: string): string {
@@ -220,10 +230,15 @@ export class GraphStore {
     const tNorm = titleNorm(input.title)
     const project = input.project
     const existing = this.db
-      .prepare("SELECT id, created FROM nodes WHERE project = ? AND type = ? AND title_norm = ?")
-      .get(project, type, tNorm) as { id: string; created: string } | undefined
+      .prepare("SELECT id, created, status FROM nodes WHERE project = ? AND type = ? AND title_norm = ?")
+      .get(project, type, tNorm) as { id: string; created: string; status: string } | undefined
     if (existing) {
       // Latest wins on the mutable fields; id + created survive re-compaction.
+      // An omitted or invalid status must not accidentally reactivate a
+      // superseded/resolved node.
+      const status = input.status && (NODE_STATUSES as readonly string[]).includes(input.status)
+        ? (input.status as NodeStatus)
+        : coerceStatus(existing.status)
       this.db
         .prepare(
           `UPDATE nodes SET summary = ?, status = ?, sessionID = ?, digestPath = ?, anchor = ?
@@ -231,7 +246,7 @@ export class GraphStore {
         )
         .run(
           input.summary ?? "",
-          coerceStatus(input.status),
+          status,
           input.sessionID ?? "",
           input.digestPath ?? "",
           input.anchor ?? "",
@@ -289,16 +304,29 @@ export class GraphStore {
    */
   supersede(oldId: string, newId: string): boolean {
     if (oldId === newId) return false
-    const res = this.db
-      .prepare("UPDATE nodes SET status = 'superseded' WHERE id = ? AND status != 'superseded'")
-      .run(oldId)
-    this.addEdge(newId, oldId, "supersedes")
-    return Number(res.changes) > 0
+    // Validate both endpoints first: a missing node must not be marked superseded
+    // without the promised edge. Do the status update and edge insert in one
+    // transaction so a failure between them cannot leave a half-applied state.
+    if (!this.db.prepare("SELECT 1 FROM nodes WHERE id = ?").get(oldId)) return false
+    if (!this.db.prepare("SELECT 1 FROM nodes WHERE id = ?").get(newId)) return false
+    this.db.exec("BEGIN")
+    try {
+      this.db
+        .prepare("UPDATE nodes SET status = 'superseded' WHERE id = ? AND status != 'superseded'")
+        .run(oldId)
+      const added = this.addEdge(newId, oldId, "supersedes")
+      this.db.exec("COMMIT")
+      return added
+    } catch (err) {
+      try { this.db.exec("ROLLBACK") } catch { /* already committed */ }
+      throw err
+    }
   }
 
   /** FTS search. Default status filter is "active" (plan §3.1); "all" opts out. */
   search(query: string, opts: SearchOpts = {}): { node: GraphNode; score: number }[] {
-    const limit = Math.min(Math.max(opts.limit ?? 10, 1), 50)
+    const rawLimit = opts.limit ?? 10
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), 50) : 10
     const status = opts.status ?? "active"
     const fts = ftsQuery(query)
     const where: string[] = []
@@ -307,10 +335,13 @@ export class GraphStore {
       params.push(fts)
       where.push("nodes_fts MATCH ?")
     } else {
-      // No usable tokens: LIKE fallback on title/summary.
-      const like = `%${query.trim().toLowerCase()}%`
+      // No usable tokens: LIKE fallback on title/summary. Empty queries match
+      // nothing; %, _, and \ in the query are escaped so they stay literal.
+      const q = query.trim().toLowerCase()
+      if (!q) return []
+      const like = `%${q.replace(/[%_\\]/g, "\\$&")}%`
       params.push(like, like)
-      where.push("(LOWER(n.title) LIKE ? OR LOWER(n.summary) LIKE ?)")
+      where.push("(LOWER(n.title) LIKE ? ESCAPE '\\' OR LOWER(n.summary) LIKE ? ESCAPE '\\')")
     }
     if (opts.type) {
       params.push(coerceType(opts.type))
@@ -380,6 +411,38 @@ export class GraphStore {
     }[]
     for (const r of rows) byStatus[r.status] = Number(r.c)
     return { nodes, edges, byStatus }
+  }
+
+  /** Extraction state is keyed by digest path so anchors from different sessions cannot collide. */
+  extractionStates(project: string, digestPath: string): Map<string, ExtractionStatus> {
+    const rows = this.db
+      .prepare("SELECT anchor, status FROM extraction_state WHERE project = ? AND digest_path = ?")
+      .all(project, digestPath) as { anchor: string; status: ExtractionStatus }[]
+    return new Map(rows.map((r) => [r.anchor, r.status]))
+  }
+
+  setExtractionState(
+    project: string,
+    digestPath: string,
+    anchor: string,
+    status: ExtractionStatus,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO extraction_state (project, digest_path, anchor, status, updated)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(project, digest_path, anchor) DO UPDATE SET
+           status = excluded.status, updated = excluded.updated`,
+      )
+      .run(project, digestPath, anchor, status, new Date().toISOString())
+  }
+
+  /** Exact normalized-title lookup for edges emitted with titles instead of IDs. */
+  findNodesByTitle(project: string, title: string): GraphNode[] {
+    const rows = this.db
+      .prepare(`SELECT ${NODE_COLS} FROM nodes n WHERE n.project = ? AND n.title_norm = ?`)
+      .all(project, titleNorm(title)) as Record<string, unknown>[]
+    return rows.map(rowToNode)
   }
 }
 

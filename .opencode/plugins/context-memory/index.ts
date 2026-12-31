@@ -194,9 +194,17 @@ export default Plugin.define({
         event.system.push({ type: "text", text: lines.join("\n") })
 
         // Transparency rule: keep the resolved budget visible in the digest header.
+        // Re-read under the per-session lock so a concurrent compaction write is
+        // never clobbered by a stale read (atomic rename prevents torn files,
+        // but only the lock prevents lost updates).
         if (digest && digest.budget.tokens !== budget.tokens) {
-          digest.budget = budget
-          await writeDigest(p, digest)
+          await withLock(sessionID, async () => {
+            const fresh = await readDigest(p)
+            if (!fresh) return
+            if (fresh.budget.tokens === budget.tokens) return
+            fresh.budget = budget
+            await writeDigest(p, fresh)
+          })
         }
       } catch (err) {
         console.error("[context-memory] context hook failed:", err)

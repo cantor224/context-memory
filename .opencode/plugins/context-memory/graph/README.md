@@ -18,19 +18,22 @@ provenance pointers, queried by three tools registered in `index.ts`.
 
 | Table | Notes |
 |---|---|
-| `nodes` | `id` (`n-<uuid>`), `project`, `type`, `title`, `title_norm`, `summary`, `status`, `session_id`, `digest_path`, `anchor`, `created`, `updated`. Idempotency key: `(project, type, title_norm)` — re-ingest updates summary/status/evidence (latest wins), preserves id + created. |
+| `nodes` | `id` (`n-<uuid>`), `project`, `type`, `title`, `title_norm`, `summary`, `status`, `session_id`, `digest_path`, `anchor`, `created`, `updated`. Idempotency key: `(project, type, title_norm)` — re-ingest updates summary/status/evidence (latest wins), preserves id + created. An omitted or invalid status on re-upsert preserves the stored status (no accidental reactivation). |
 | `nodes_fts` | External-content FTS5 over `title` + `summary`, synced by `AFTER INSERT` / `AFTER UPDATE OF title,summary` / `AFTER DELETE` triggers. Every schema object created `IF NOT EXISTS`. |
-| `edges` | `from`, `to`, `relation`, `created`. Relations: `decided_by`, `supersedes`, `blocked_by`, `resolved_by`, `relates_to`, `mentions`. Unknown endpoint → no-op. |
+| `edges` | `from`, `to`, `relation`, `created`. Relations: `decided_by`, `supersedes`, `blocked_by`, `resolved_by`, `relates_to`, `mentions`. Unknown endpoint → no-op. `supersede` validates both endpoints and commits status+edge in one transaction. |
 
 Node types: `decision · problem · goal · file · term · constraint · artifact`.
 Statuses: `active · superseded · resolved`. Search defaults to `status=active`
 (supersedes edges are the anti-rot mechanism — old nodes stay traceable).
 
 `GraphStore` API: `upsertNode`, `getNode`, `addEdge`, `supersede(oldId, newId)`
-(the *only* way `supersedes` edges are created — it adds the new→old edge and
-flips the old node's status), `search`, `candidates` (FTS feed for the extractor,
-any status), `expand`, `stats`, `close`. Helpers: `ftsQuery` (quote tokens,
-OR-join), `titleNorm`, `readEvidenceText` (digest path + `A-###` anchor → entry text).
+(the *only* way `supersedes` edges are created — validates both endpoints, then
+in one transaction adds the new→old edge and flips the old node's status;
+returns whether the edge was inserted), `search` (limit is floored/clamped to
+1–50, empty queries match nothing, LIKE fallback escapes `%`/`_`/`\`),
+`candidates` (FTS feed for the extractor, any status), `expand`, `stats`, `close`.
+Helpers: `ftsQuery` (quote tokens, OR-join), `titleNorm`, `readEvidenceText`
+(digest path + `A-###` anchor → entry text).
 
 ## Extraction (`extract.ts`)
 
@@ -40,6 +43,8 @@ alongside FTS-supplied candidate nodes, and the model returns `{nodes, edges}`
 JSON. Rules the prompt enforces:
 
 - one node per durable fact; every node keeps an evidence pointer (`A-###` anchor)
+  from an entry actually extracted in this batch (anchors outside the batch are
+  rejected — no evidence behind them)
 - `supersedes` routed through `store.supersede` when a new entry contradicts an
   existing candidate; other relations via `addEdge` (D-016)
 - entry ages are computed from the captured local `YYYY-MM-DD HH:MM` components

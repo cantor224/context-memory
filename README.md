@@ -32,9 +32,15 @@ nothing durable is lost:
   that produced it.
 - **🔁 Anti-rot** — idempotent upserts survive re-compaction; when a new decision
   contradicts an old one, a `supersedes` edge links them and the old node flips to
-  `superseded`.
+  `superseded`. Supersede is atomic (endpoint-validated, single transaction) and
+  re-upserts never resurrect a superseded node on an omitted/invalid status.
 - **🔍 Keyword recall** — `memory_lookup` pages the digest's INDEX / ARCHIVE on
   demand.
+- **🛡️ Durable writes** — every digest write is atomic (UUID temp file + rename)
+  and the context hook re-reads under the per-session lock before writing the
+  budget, so concurrent compaction writes can't clobber each other. Multiline
+  field values are escaped on render, so embedded `Outcome:` / `###` lines
+  can't be mistaken for new fields or ARCHIVE headings.
 
 ## Pipeline
 
@@ -169,7 +175,7 @@ registration, `ctx.experimental.generate.text`). Everything else is pure Node
 │   ├── project-key.ts    # project key + graph root resolution
 │   ├── extract.ts        # LLM extraction: digest entries → nodes + edges
 │   └── edges.ts          # query renderers for the three graph tools
-├── test-unit.mjs         # 108 checks
+├── test-unit.mjs         # 124 checks
 └── test-integration.mjs  # 44 checks (fake ctx)
 ```
 
@@ -181,7 +187,7 @@ The repo root keeps the plugin at `.opencode/plugins/context-memory/` so the rep
 Node ≥ 23 strips TypeScript types natively, so the suites run with plain `node`:
 
 ```powershell
-node .opencode/plugins/context-memory/test-unit.mjs          # 108 passed
+node .opencode/plugins/context-memory/test-unit.mjs          # 124 passed
 node .opencode/plugins/context-memory/test-integration.mjs   # 44 passed
 ```
 
