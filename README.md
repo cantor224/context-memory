@@ -155,9 +155,9 @@ registration, `ctx.experimental.generate.text`). Everything else is pure Node
 |---|---|---|
 | **OpenCode** | ✅ native, full | — |
 | **OpenCode-family agents** sharing the V2 plugin API | ✅ works as-is | copy the folder |
-| **Claude Code** | 🔶 adapter port | `PreCompact` hook → distill; `SessionStart` hook or `CLAUDE.md` → pointer injection; tools as MCP server or skills. Core + digest format port untouched. |
-| **Codex CLI** | 🔶 partial | No public compaction hook; graph tools work via an MCP wrapper, digest maintenance needs a manual/skill-triggered distill. |
-| **Hermes / newer agents** | 🔶 depends | Full port needs: (a) a compaction/lifecycle hook, (b) dynamic tool registration, (c) an LLM call from plugin code. (a)+(b)+(c) ⇒ rewrite `index.ts` only. |
+| **Claude Code** | ✅ adapter shipped | `PreCompact` hook → distill; `SessionStart` hook → pointer injection; tools via the stdio MCP server. See [adapters/README.md](.opencode/plugins/context-memory/adapters/README.md). |
+| **Codex CLI** | ✅ adapter shipped | Same hook protocol as Claude Code (`PreCompact` stdout differs → `{}`); MCP server via `config.toml`. |
+| **Hermes** | ✅ adapter shipped | `pre_llm_call` → `{"context": ...}` injection; refresh anchored on `pre_auxiliary_call` (compression attempts); MCP via `config.yaml`. |
 
 ## Repo layout
 
@@ -175,7 +175,10 @@ registration, `ctx.experimental.generate.text`). Everything else is pure Node
 │   ├── project-key.ts    # project key + graph root resolution
 │   ├── extract.ts        # LLM extraction: digest entries → nodes + edges
 │   └── edges.ts          # query renderers for the three graph tools
-├── test-unit.mjs         # 124 checks
+├── adapters/             # Claude Code / Codex / Hermes wiring (hooks + MCP)
+│   ├── README.md         # per-agent wiring snippets, contracts, changelog
+│   └── core/             # paths, transcript, llm, session-start, refresh, mcp-server
+├── test-unit.mjs         # 145 checks
 └── test-integration.mjs  # 44 checks (fake ctx)
 ```
 
@@ -187,7 +190,7 @@ The repo root keeps the plugin at `.opencode/plugins/context-memory/` so the rep
 Node ≥ 23 strips TypeScript types natively, so the suites run with plain `node`:
 
 ```powershell
-node .opencode/plugins/context-memory/test-unit.mjs          # 124 passed
+node .opencode/plugins/context-memory/test-unit.mjs          # 145 passed
 node .opencode/plugins/context-memory/test-integration.mjs   # 44 passed
 ```
 

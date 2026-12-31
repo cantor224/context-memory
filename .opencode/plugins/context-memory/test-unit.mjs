@@ -11,6 +11,10 @@ import { buildDelta, extractJSON, extractText } from "./distill.ts"
 import { GraphStore, ftsQuery, titleNorm, readEvidenceText } from "./graph/store.ts"
 import { renderSearch, renderExpand, renderEvidence } from "./graph/edges.ts"
 import { extractNodes } from "./graph/extract.ts"
+import { normalizeLine, parseTranscript, messagesFromRequestMessages } from "./adapters/core/transcript.mjs"
+import { llmCmd, agentDir, digestPath, agentFromArgs } from "./adapters/core/paths.mjs"
+import { makeGenerateCtx } from "./adapters/core/llm.mjs"
+import { isCompressionTask } from "./adapters/core/refresh.mjs"
 
 let pass = 0, fail = 0
 function check(name, cond, extra = "") {
@@ -479,6 +483,65 @@ check("succeeded stale entries are not re-extracted", retryCalls === 1 && staleR
 
 exStore.close()
 fs.rmSync(exDir, { recursive: true, force: true })
+
+// ---------------------------------------------------------------- adapter: transcript
+console.log("== adapter transcript ==")
+const claudeLine = normalizeLine({
+  type: "assistant", timestamp: "2026-12-31T10:00:00.000Z",
+  message: { role: "assistant", content: [{ type: "text", text: "hello world" }] },
+})
+check("claude text message", claudeLine?.role === "assistant" && claudeLine.content === "hello world")
+check("claude timestamp parsed", claudeLine?.time === Date.parse("2026-12-31T10:00:00.000Z"))
+const claudeTool = normalizeLine({
+  type: "assistant",
+  message: { role: "assistant", content: [{ type: "tool_use", name: "Bash", input: { command: "ls -la" } }] },
+})
+check("claude tool_use summarized", claudeTool?.content.includes("[tool Bash") && claudeTool.content.includes("ls -la"), JSON.stringify(claudeTool))
+const codexLine = normalizeLine({
+  timestamp: "2026-12-31T10:00:01.000Z", type: "response_item",
+  payload: { type: "message", role: "user", content: [{ type: "input_text", text: "do the thing" }] },
+})
+check("codex response_item message", codexLine?.role === "user" && codexLine.content === "do the thing")
+const genericLine = normalizeLine({ role: "user", content: "plain" })
+check("generic role/content", genericLine?.role === "user" && genericLine.content === "plain")
+check("empty content -> null", normalizeLine({ type: "assistant", message: { role: "assistant", content: [] } }) === null)
+check("non-object -> null", normalizeLine(null) === null && normalizeLine(42) === null)
+const lines = parseTranscript([
+  JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text: "one" }] } }),
+  "not json",
+  JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "two" }] } }),
+  "",
+].join("\n"))
+check("parseTranscript skips bad lines", lines.length === 2 && lines[0].content === "one" && lines[1].content === "two")
+const reqMsgs = messagesFromRequestMessages([
+  { role: "system", content: "you are helpful" },
+  { role: "user", content: "hi" },
+  { role: "assistant", content: [{ type: "text", text: "hello" }] },
+  { role: "tool", content: "result noise" },
+])
+check("hermes request_messages -> user/assistant only", reqMsgs.length === 2 && reqMsgs[0].content === "hi" && reqMsgs[1].content === "hello", JSON.stringify(reqMsgs))
+check("request_messages non-array -> []", messagesFromRequestMessages(undefined).length === 0)
+
+// ---------------------------------------------------------------- adapter: paths/llm
+console.log("== adapter paths/llm ==")
+check("llmCmd claude default", llmCmd("claude-code") === "claude -p")
+check("llmCmd codex default", llmCmd("codex") === "codex exec -")
+check("llmCmd hermes default", llmCmd("hermes") === "hermes chat -q")
+process.env.CONTEXT_MEMORY_LLM_CMD = "my-llm --x"
+check("llmCmd override", llmCmd("codex") === "my-llm --x")
+delete process.env.CONTEXT_MEMORY_LLM_CMD
+process.env.CONTEXT_MEMORY_DIR = "Z:\\mem-test"
+check("agentDir subdir", agentDir("claude-code") === path.join("Z:\\mem-test", "claude-code"))
+check("digestPath per agent", digestPath("codex", "ses_1") === path.join("Z:\\mem-test", "codex", "ses_1", "digest.md"))
+delete process.env.CONTEXT_MEMORY_DIR
+check("agentFromArgs flag wins", agentFromArgs(["--agent", "hermes", "--format", "hermes"]) === "hermes")
+process.env.CONTEXT_MEMORY_AGENT = "codex"
+check("agentFromArgs env", agentFromArgs([]) === "codex" && agentFromArgs(["--agent", "x"]) === "x")
+delete process.env.CONTEXT_MEMORY_AGENT
+check("agentFromArgs fallback", agentFromArgs([]) === "claude-code")
+const adapterCtx = makeGenerateCtx("codex")
+check("makeGenerateCtx shape", typeof adapterCtx?.experimental?.generate?.text === "function")
+check("isCompressionTask", isCompressionTask("compression") && isCompressionTask("Compress session") && !isCompressionTask("title") && !isCompressionTask(undefined))
 
 console.log(`\n${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

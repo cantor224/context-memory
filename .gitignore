@@ -11,3 +11,6 @@ debug.log
 .idea/
 .DS_Store
 Thumbs.db
+
+# research artifacts (firecrawl doc dumps)
+.firecrawl/
