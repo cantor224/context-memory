@@ -186,6 +186,30 @@ registration, `ctx.experimental.generate.text`). Everything else is pure Node
 The repo root keeps the plugin at `.opencode/plugins/context-memory/` so the repo
 *is* the install layout: clone, copy one folder, done.
 
+---
+
+## 🗺️ Code Graph
+
+The repo root's `Graphify/` folder holds a navigable knowledge graph of this codebase, built with [Graphify](https://github.com/safishamsi/graphify) at commit `1a02b39` — 338 nodes, 650 edges, 10 communities (0 tokens spent; pure AST extraction):
+
+| File | Purpose |
+|---|---|
+| `Graphify/graph.html` | Interactive graph — open in any browser, no server needed |
+| `Graphify/graph.json` | Raw graph data |
+| `Graphify/GRAPH_REPORT.md` | Audit report: god nodes, surprising connections, suggested questions |
+
+Quick lookups with the [Graphify CLI](https://docs.graphify.com) (run from the repo root):
+
+```bash
+graphify def GraphStore --graph Graphify\graph.json        # where is it defined?
+graphify callers extractNodes --graph Graphify\graph.json  # who calls it?
+graphify query "how does supersede flip a node?" --graph Graphify\graph.json
+```
+
+After code changes, refresh with `graphify update .` and copy the three files from `graphify-out/` back into `Graphify/`.
+
+---
+
 ## Tests
 
 Node ≥ 23 strips TypeScript types natively, so the suites run with plain `node`:

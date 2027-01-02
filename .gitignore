@@ -14,3 +14,6 @@ Thumbs.db
 
 # research artifacts (firecrawl doc dumps)
 .firecrawl/
+
+# Graphify working data (regenerable via `graphify update`)
+graphify-out/
